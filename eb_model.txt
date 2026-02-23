@@ -1,0 +1,289 @@
+classdef EulerBernoulliModel
+    properties
+        % Robot dimensions
+        L = 0.0037 % length in x-direction, meters
+        h = 185e-6 % thickness/height in y direction, meters
+        w = 0.0015 % width in z direction, meters
+        beta_R_degree = 45 % βR=45∘
+        beta_R_radians % radians
+        E = 8.45e4;  % Young's modulus of the beam's material = 84,500 Pa with uncertainty: +- 2,500 Pa
+        m_magnitude = 62000 % Magnetization (material property) = 62,000 +- 10000 A/m (ampers/meter)
+        A % Cross-sectional area, m^2
+        I % Second moment of area m^4
+        x_points %  Positions along robot length
+        omega_s % Spatial angular frequency of magnetization profile
+        deflection_y % Store calculated deflection
+        theta_values % Store calculated angles
+        tolerance = 0.05 % Tolerance for alignment of M_Net and B in rotation step
+        rotation_gain = 0.1 % Radians of rotation
+        ds % stepsize: spacing between points
+
+    end
+    methods
+        % Constructor for properties that need to be calculated once
+        function obj = EulerBernoulliModel()
+            obj.A = obj.h * obj.w;
+            obj.I = obj.w * obj.h^3 / 12;
+            obj.x_points = linspace(0, obj.L, 100);  
+            obj.omega_s = 2*pi / obj.L;
+            obj.beta_R_radians = deg2rad(obj.beta_R_degree);
+            obj.ds = obj.L / (length(obj.x_points) - 1);  
+        end
+
+        % Calculate tau
+        function tau_m = tau_m(obj, s, theta, B_xy, alpha)       
+            tau_m = obj.m_magnitude * B_xy * sin(theta - (obj.omega_s * s + obj.beta_R_radians) + alpha);
+        end
+
+        % Calculate V or C shape with BVS
+        function dyds = fode(obj, s, y, B_xy, alpha)
+            current_theta = y(1);           
+            current_curvature = y(2);
+
+            tau = obj.tau_m(s, current_theta, B_xy, alpha); % Call function to calculate tau
+            
+            dyds = [current_curvature;
+                    -tau*obj.A / (obj.E*obj.I)];
+        end
+        
+        % Boundary conditions
+        function res = bcfcn(~, ya, yb)
+            % Free-free: zero curvature at both ends
+            res = [ya(2);    
+                yb(2)];   
+        end
+        
+        % Guesses
+        function g = guess(~, ~)
+            g = [0;
+                 0];
+        end
+        
+        % Calculate theta values
+        function theta_values = solve_shape(obj, B_xy, alpha_degree)
+            xmesh = linspace(0, obj.L, 50);
+            % Pass parameters to the functions
+            solinit = bvpinit(xmesh, @(s) obj.guess(s));
+            sol = bvp4c(@(s,y) obj.fode(s, y, B_xy, alpha_degree), ...
+                @(ya,yb) obj.bcfcn(ya, yb), ...
+                solinit);
+
+            % Extract solution
+            s_fine = linspace(0, obj.L, 100);
+            theta_sol = deval(sol, s_fine);
+            theta_values = theta_sol(1, :);  
+        end
+        
+        % Get global x- and y-coordinates
+        function [x_shape, y_shape] = theta_to_cartesian(obj, theta_values)
+            % Initialization 
+            x_shape = zeros(size(obj.x_points));
+            y_shape = zeros(size(obj.x_points));
+            
+            for i = 2:length(obj.x_points)
+                % Move cos(θ)*ds in x-direction
+                x_shape(i) = x_shape(i-1) + cos(theta_values(i)) * obj.ds;
+                % Move sin(θ)*ds in y-direction
+                y_shape(i) = y_shape(i-1) + sin(theta_values(i)) * obj.ds;
+            end
+
+        end
+
+        function R = rotation_matrix(~, theta)
+            % Calculate rotation matrix for given angle theta
+            R = [cos(theta), -sin(theta), 0;
+                 sin(theta),  cos(theta), 0;
+                 0,          0,          1];
+        end
+
+        function m = magnetization(obj, s)
+            % Calculate magnetization vector at position s
+            m = obj.m_magnitude * [cos(obj.omega_s * s + obj.beta_R_radians);
+                                   sin(obj.omega_s * s + obj.beta_R_radians);
+                                   0];
+        end
+
+        % Calculate M_Net
+        function M_Net = M_Net(obj, theta_values)
+            % Define B vector and alpha_global
+            M_Net = [0; 0; 0];
+            for i = 1:length(obj.x_points)
+                % Riemann sum
+                s = obj.x_points(i); % Position along the beam
+                theta = theta_values(i);
+                R = obj.rotation_matrix(theta);
+                m = obj.magnetization(s);
+                M_Net = M_Net + R *  m * obj.A * obj.ds;
+            end
+        end
+        
+        % COnvert y-values to theta-values for plotting
+        function theta_values = y_to_theta(obj, y_values)
+            % Convert deflection y(x) to angular deflection θ(s) for small deflections
+            theta_values = zeros(size(y_values));
+
+            for i = 2:length(obj.x_points)-1
+                % Central difference: dθ/dx ≈ (y(i+1) - y(i-1)) / (2*ds)
+                theta_values(i) = (y_values(i+1) - y_values(i-1)) / (2 * obj.ds);
+            end
+            % Handle boundaries
+            theta_values(1) = (y_values(2) - y_values(1)) / obj.ds;
+            theta_values(end) = (y_values(end) - y_values(end-1)) / obj.ds;
+        end
+        
+        % Animation
+        function animate_robot(obj, y_values, duration)
+            figure;
+            h = plot(NaN, NaN, 'b-', 'LineWidth', 3);
+            axis equal; grid on;
+            xlim([-obj.L, obj.L]); ylim([-obj.L/2, obj.L/2]);
+            title('Soft Robot Deformation');
+    
+            % Handle both small and large deflection cases
+            if isempty(obj.theta_values)
+                % Small deflection: use y(x) directly
+                x_shape = obj.x_points;
+                y_shape = y_values;
+            else
+                % Large deflection: convert θ(s) to Cartesian
+                [x_shape, y_shape] = obj.theta_to_cartesian(obj.theta_values);
+            end
+    
+            % Animation loop
+            for i = 1:length(x_shape)
+                set(h, 'XData', x_shape(1:i), 'YData', y_shape(1:i));
+                drawnow;
+                pause(duration/length(x_shape));
+            end
+        end
+
+
+        % Main function encompassing the EulerBernoulliModel
+        function [y, theta_values] = main(obj, alpha_degree, B_xy, control_mode)
+            y = zeros(size(obj.x_points)); % deflection in vertical direction, rest state
+            C = obj.m_magnitude * obj.A * obj.L^3 *B_xy / (8*pi^3 * obj.E * obj.I); % 𝑚𝐴𝐿^3 *𝐵 / 8𝜋^3 * 𝐸𝐼
+            theta_values = [];
+            
+            switch control_mode
+                case 'deflection'
+                    % defl
+                    if B_xy > 0 && B_xy < 6
+                        % small deflection: calculate vertical deflection y at point x=s
+                        % sine shape
+                        if alpha_degree == 225
+                            % sine
+                            for i = 1:length(obj.x_points)
+                                y(i) = C * sin(2*pi*i/obj.L);
+                            end
+                            % cosine shape
+                        elseif alpha_degree == 315
+                            % cosine
+                            for i = 1:length(obj.x_points)
+                                y(i) = C * cos(2*pi*i/obj.L);
+                            end
+                            % Weighted combination of sine + cosine
+                        else  % Weighted combination for arbitrary alpha
+                            alpha_rad = deg2rad(alpha_degree);
+
+                            % Conversions of principal directions from degrees to radians
+                            principal1_rad = deg2rad(225);  % Sine shape direction
+                            principal2_rad = deg2rad(315);  % Cosine shape direction
+
+                            % Project alpha onto the principal directions
+                            weight_sin = cos(alpha_rad - principal1_rad);  % Projection onto 225° (sine)
+                            weight_cos = cos(alpha_rad - principal2_rad);  % Projection onto 315° (cosine)
+
+                            for i = 1:length(obj.x_points)
+                                x = obj.x_points(i);
+                                y(i) = C * (weight_cos * cos(2*pi*x/obj.L) + ...
+                                    weight_sin * sin(2*pi*x/obj.L));
+                            end
+                        end
+
+                    elseif B_xy > 15
+                        % large deflection
+                        % "V" shape
+                        if alpha_degree == 135
+                            theta_values = obj.solve_shape(B_xy, alpha_degree);                    
+                            % "C" shape
+                        elseif alpha_degree == 315
+                            theta_values = obj.solve_shape(B_xy, alpha_degree);
+                        end
+                    end
+
+                case 'z_rotation'
+                    % Rotation along z-axis
+                    % until its Mnet aligns with Bxy (cross product = 0)
+                    % then C- or V-shape
+                    % Define B vector and alpha_global
+                    B_global = B_xy * [cosd(alpha_degree); sind(alpha_degree); 0];
+                    alpha_global = alpha_degree;
+
+                    % Get initial shape
+                    theta_values = obj.solve_shape(B_xy, alpha_degree);
+                    M_net = obj.M_Net(theta_values);  
+                    torque = cross(M_net, B_global);
+                    phi = 0; % Global position of the robot
+
+                    % Loop (rotation)
+                    while abs(torque(3)) > obj.tolerance
+                        % ROtate
+                        % Calculate rotation step proportional to torque
+                        rotation_step = torque(3) * obj.rotation_gain;
+
+                        % Update orientation
+                        phi = phi + rotation_step;
+
+                        % Update effective field direction in robot frame
+                        alpha_effective = alpha_global - phi;
+
+                        % Re-solve shape with new effective alpha
+                        theta_values = obj.solve_shape(B_xy, alpha_effective);
+                        M_net = obj.M_Net(theta_values);
+                        % Recompute torque
+                        torque = cross(M_net, B_global);
+
+                    end
+                    
+                case 'y_steering'
+                    % Y-axis steering with B_z
+                    % For Y-axis steering (tilting up/down)
+                    B_z = 1; % Default value
+                    B_global = [0; 0; B_z];  % Vertical field component only
+                    tilt_angle = 0;  % Track tilt about y-axis 
+
+                    theta_values = obj.solve_shape(B_xy, alpha_degree);
+                    M_net = obj.M_Net(theta_values);
+                    torque = cross(M_net, B_global);
+
+                    % Loop for y-axis steering
+                    while abs(torque(2)) > obj.tolerance  % y-component of torque
+                        % Calculate rotation step proportional to torque
+                        rotation_step = torque(2) * obj.rotation_gain;
+                        % Update tilt angle (rotation about y-axis)
+                        tilt_angle = tilt_angle + rotation_step;
+                        theta_values = obj.solve_shape(B_xy, alpha_degree);  % alpha stays same
+                        M_net = obj.M_Net(theta_values);
+                        torque = cross(M_net, B_global);  
+                    end
+                    % Store results in object properties
+                    obj.deflection_y = y;
+                    if ~isempty(theta_values)
+                        obj.theta_values = theta_values;
+                    end
+            end
+
+            if isempty(theta_values) && ~isempty(y)
+                % Convert small deflection y(x) to θ(s) for visualization
+                obj.theta_values = obj.y_to_theta(y);
+            end
+
+            % Now visualize
+            obj.animate_robot(y, 2.0);
+           
+        end
+    end
+end
+
+
+
